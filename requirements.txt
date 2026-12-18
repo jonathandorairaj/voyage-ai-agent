@@ -24,6 +24,7 @@ idna==3.11
 Jinja2==3.1.6
 jiter==0.13.0
 jsonschema==4.26.0
+langgraph==1.2.20
 langsmith[openai-agents]==0.14.17
 jsonschema-specifications==2025.9.1
 MarkupSafe==3.0.3

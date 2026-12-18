@@ -12,37 +12,62 @@ A multi-agent AI system that plans complete travel itineraries on demand. Submit
 
 ## How it works
 
-Voyage runs five agents in sequence. Each agent has a defined role, a structured output schema, and access to specific tools. Results from earlier agents are passed as context into later ones.
+Voyage uses five specialised agents. Each one has a defined role, a structured output schema, and specific tools:
+
+| Agent | Job | Tools | Output |
+|---|---|---|---|
+| Destination Research Agent | Attractions with coordinates and descriptions | `search_places` | `DestinationResearch` |
+| Hotel Planner | Hotels with prices and amenities | `search_places` | `HotelRecommendation` |
+| Food Explorer | Restaurants, cuisines, neighbourhoods | `search_places` | `FoodRecommendations` |
+| Itinerary Planner | Day-by-day schedule with travel times between stops | `travel_time`, `get_weather` | `Itinerary` |
+| Travel Plan Critic | Reviews the plan and fixes what's unrealistic | none | see below |
+
+Each agent uses the [OpenAI Agents SDK](https://github.com/openai/openai-agents-python) with `gpt-4.1-mini` and Pydantic output types enforced via `output_type`. The same agents can be run by two pipelines, chosen per request with the `pipeline` field (a dropdown in the chat bar).
+
+### Sequential pipeline (`app/agents.py`, the default)
+
+The original design. Each agent waits for the one before it, and the critic re-generates the complete `FinalTravelPlan`.
 
 ```
-User query
-    │
-    ▼
-1. Destination Research Agent   → attractions, coordinates, descriptions
-    │
-    ▼
-2. Hotel Planner                → hotel recommendations with amenities and pricing
-    │
-    ▼
-3. Food Explorer                → restaurants, cuisines, neighbourhoods
-    │
-    ▼
-4. Itinerary Planner            → day-by-day schedule with travel times between stops
-    │
-    ▼
-5. Travel Plan Critic           → reviews and finalises the complete plan
-    │
-    ▼
-  Structured output streamed to UI section by section
+query ─► research ─► hotels ─► food ─► itinerary ─► critic ─► FinalTravelPlan
 ```
 
-Each agent uses the [OpenAI Agents SDK](https://github.com/openai/openai-agents-python) with a `gpt-4.1-mini` model and Pydantic output types enforced via the SDK's `output_type` parameter.
+### LangGraph pipeline (`app/agents_langgraph.py`)
+
+A [LangGraph](https://langchain-ai.github.io/langgraph/) `StateGraph` with a wider fan-out and a slim critic:
+
+```
+        ┌─► research ─┐
+query ──┼─► hotels   ─┼─► itinerary ─► critic (CriticReview) ─► merge ─► FinalTravelPlan
+        └─► food     ─┘
+```
+
+- **Research, hotels and food start together.** Hotels and food only need the city, which is in the query, so they no longer wait for research. The itinerary waits for all three.
+- **Slim critic.** Instead of re-writing the whole plan, the critic returns a `CriticReview`: `notes`, an optional corrected `itinerary`, and names of attractions, hotels or restaurants to remove. `_merge_review()` builds the `FinalTravelPlan` from the other agents' outputs plus those changes. A removal can never empty a section.
+- **Same stream format.** The events match the sequential pipeline. `research_done`, `hotels_done` and `restaurants_done` can arrive in any order, and `done` also carries a `review` summary of what the critic changed.
+
+### Why the LangGraph pipeline looks like this
+
+Measured in LangSmith on a 2-day Turin trip (about 41–44s with hotels and food parallel, but still after research):
+
+| Step | Time | Note |
+|---|---|---|
+| Research | 13–18s | Most variable step (2–4 LLM calls, 1–9 Places lookups) |
+| Hotels / food | 6–10s each | Were waiting for research only to read the city name |
+| Itinerary | ~5s | Needs everything before it |
+| Critic | 13–14s | One LLM call re-writing data the page already showed |
+
+Running hotels and food alongside each other saved only ~6–7s, about the same as run-to-run variation, so the remaining time went to research and the critic. Starting hotels and food immediately and slimming the critic target those two directly.
+
+**Trade-offs:** hotels and food no longer see the attraction list, so picks may be less tailored to where the sightseeing is. If the critic revises the itinerary, the page re-renders that section when the trip finishes. Compare both pipelines on the same queries before choosing one (see *Tracing with LangSmith*: filter by the `sequential` and `langgraph` tags).
 
 ---
 
 ## Features
 
 - **Progressive streaming** — sections appear in the UI as each agent finishes, not all at once
+- **Two pipelines** — switch between the original sequential pipeline and the faster LangGraph one from the chat bar; history shows which one ran and how long it took
+- **Critic's notes** — the reviewer's advice and any changes it made are shown under the itinerary and in the PDF
 - **LangSmith tracing** — every trip traced end to end, including each agent's LLM and tool calls
 - **Interactive map** — Leaflet.js map with colour-coded markers for attractions, hotels, and restaurants
 - **Travel times** — Google Distance Matrix API estimates time between itinerary stops
@@ -72,6 +97,7 @@ Each agent uses the [OpenAI Agents SDK](https://github.com/openai/openai-agents-
 ├── app/
 │   ├── main.py          # FastAPI app, routes, CORS
 │   ├── agents.py        # Agent definitions and sequential pipeline
+│   ├── agents_langgraph.py  # LangGraph pipeline (parallel fan-out, slim critic)
 │   ├── schemas.py       # Pydantic output types for each agent
 │   ├── tools.py         # search_places, travel_time, get_weather
 │   ├── guardrails.py    # Input validation / banned topic filter
@@ -118,8 +144,10 @@ Streams the trip plan as newline-delimited JSON events using Server-Sent Events.
 
 **Request body:**
 ```json
-{ "query": "5 days in Tokyo in April" }
+{ "query": "5 days in Tokyo in April", "pipeline": "langgraph" }
 ```
+
+`pipeline` is optional: `"sequential"` (default) or `"langgraph"`. See *How it works* for the difference. Both stream the same events; with `langgraph`, `research_done`, `hotels_done` and `restaurants_done` can arrive in any order, and `done` also includes `"review": {"itinerary_revised": bool, "removed": {"attractions": [...], "hotels": [...], "restaurants": [...]}}`. The frontend has a switch for this in the chat bar. The same field works on `POST /api/plan-trip`.
 
 ---
 
@@ -194,7 +222,7 @@ Then open [http://localhost:8000](http://localhost:8000). The API serves `html-f
 
 ## Tracing with LangSmith
 
-Trip plans are traced to [LangSmith](https://smith.langchain.com) when these are set (in `.env` locally, or in Vercel's environment variables):
+Both pipelines are traced to [LangSmith](https://smith.langchain.com) when these are set (in `.env` locally, or in Vercel's environment variables):
 
 ```bash
 LANGSMITH_TRACING=true
@@ -205,7 +233,8 @@ LANGSMITH_PROJECT=voyage
 
 Each trip is one trace named `voyage-trip-plan`:
 
-- Tagged `sequential`; the five agent runs sit directly under it.
+- **Sequential:** tagged `sequential`; the five agent runs sit directly under it.
+- **LangGraph:** tagged `langgraph`; one child per graph node (`research`, `hotels`, `food`, `itinerary`, `critic`), with the first three overlapping in time.
 - **Inside each agent:** `OpenAIAgentsTracingProcessor` (registered in `app/telemetry.py`) adds the agent's LLM calls, tool calls (`search_places`, `travel_time`, `get_weather`) and token usage.
 
 Every run carries metadata you can filter on: `pipeline`, `environment` (`local`, `preview` or `production`, from `VERCEL_ENV`), and on Vercel `git_commit`, `git_branch`, `deployment_url` and `region`.

@@ -1,6 +1,7 @@
 import json
 import logging
 from pathlib import Path
+from typing import Literal
 
 from fastapi import FastAPI, Request, APIRouter
 from fastapi.middleware.cors import CORSMiddleware
@@ -12,6 +13,7 @@ from opentelemetry.instrumentation.fastapi import FastAPIInstrumentor
 from app.telemetry import setup_telemetry, setup_langsmith, flush_traces, trips_counter, pdf_downloads_counter
 from app.guardrails import validate_query
 from app.agents import run_trip_planner, run_trip_planner_stream
+from app.agents_langgraph import run_trip_planner_graph, run_trip_planner_graph_stream
 from frontend.pdf_export import generate_trip_pdf
 
 # Initialise OTel before the app is created so the instrumentor
@@ -39,6 +41,20 @@ app.add_middleware(
 
 class TripRequest(BaseModel):
     query: str
+    # "sequential" = original pipeline (app/agents.py)
+    # "langgraph"  = LangGraph with research, hotels and food in parallel (app/agents_langgraph.py)
+    pipeline: Literal["sequential", "langgraph"] = "sequential"
+
+
+PLANNERS = {
+    "sequential": run_trip_planner,
+    "langgraph": run_trip_planner_graph,
+}
+
+STREAM_PLANNERS = {
+    "sequential": run_trip_planner_stream,
+    "langgraph": run_trip_planner_graph_stream,
+}
 
 
 logger = logging.getLogger(__name__)
@@ -77,7 +93,7 @@ async def plan_trip(request: TripRequest):
         return {"error": "Query contains banned topics. Please revise your query."}
 
     try:
-        result = await run_trip_planner(request.query)
+        result = await PLANNERS[request.pipeline](request.query)
         return {"result": result}
     except Exception as e:
         return {"error": str(e)}
@@ -107,7 +123,7 @@ async def plan_trip_stream(request: TripRequest):
 
     try:
         return StreamingResponse(
-            _flush_after(run_trip_planner_stream(request.query)),
+            _flush_after(STREAM_PLANNERS[request.pipeline](request.query)),
             media_type="text/event-stream"
         )
     except Exception as e:
