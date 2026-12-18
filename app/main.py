@@ -1,3 +1,5 @@
+import json
+import logging
 from pathlib import Path
 
 from fastapi import FastAPI, Request, APIRouter
@@ -7,7 +9,7 @@ from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel
 from opentelemetry.instrumentation.fastapi import FastAPIInstrumentor
 
-from app.telemetry import setup_telemetry, trips_counter, pdf_downloads_counter
+from app.telemetry import setup_telemetry, setup_langsmith, flush_traces, trips_counter, pdf_downloads_counter
 from app.guardrails import validate_query
 from app.agents import run_trip_planner, run_trip_planner_stream
 from frontend.pdf_export import generate_trip_pdf
@@ -15,6 +17,7 @@ from frontend.pdf_export import generate_trip_pdf
 # Initialise OTel before the app is created so the instrumentor
 # can attach to the tracer/meter providers we just configured.
 setup_telemetry()
+setup_langsmith()
 
 app = FastAPI(
     title="AI Trip Planner Agent",
@@ -38,6 +41,25 @@ class TripRequest(BaseModel):
     query: str
 
 
+logger = logging.getLogger(__name__)
+
+
+async def _flush_after(stream):
+    """Pass the stream through, then flush traces before the response closes.
+
+    If the pipeline fails part-way (e.g. an agent hits its turn limit), log it
+    and send an "error" event instead of cutting the stream off.
+    """
+    try:
+        async for chunk in stream:
+            yield chunk
+    except Exception as e:
+        logger.exception("Trip planning failed")
+        yield json.dumps({"status": "error", "message": f"Trip planning failed: {e}"}) + "\n"
+    finally:
+        await flush_traces()
+
+
 class TripResponse(BaseModel):
     result: dict
 
@@ -59,6 +81,8 @@ async def plan_trip(request: TripRequest):
         return {"result": result}
     except Exception as e:
         return {"error": str(e)}
+    finally:
+        await flush_traces()
     
 
 @router.post("/generate-pdf")
@@ -83,7 +107,7 @@ async def plan_trip_stream(request: TripRequest):
 
     try:
         return StreamingResponse(
-            run_trip_planner_stream(request.query),
+            _flush_after(run_trip_planner_stream(request.query)),
             media_type="text/event-stream"
         )
     except Exception as e:

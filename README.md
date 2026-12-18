@@ -43,6 +43,7 @@ Each agent uses the [OpenAI Agents SDK](https://github.com/openai/openai-agents-
 ## Features
 
 - **Progressive streaming** — sections appear in the UI as each agent finishes, not all at once
+- **LangSmith tracing** — every trip traced end to end, including each agent's LLM and tool calls
 - **Interactive map** — Leaflet.js map with colour-coded markers for attractions, hotels, and restaurants
 - **Travel times** — Google Distance Matrix API estimates time between itinerary stops
 - **PDF export** — download the full itinerary as a formatted PDF (ReportLab)
@@ -74,7 +75,7 @@ Each agent uses the [OpenAI Agents SDK](https://github.com/openai/openai-agents-
 │   ├── schemas.py       # Pydantic output types for each agent
 │   ├── tools.py         # search_places, travel_time, get_weather
 │   ├── guardrails.py    # Input validation / banned topic filter
-│   └── telemetry.py     # OpenTelemetry setup (traces + metrics)
+│   └── telemetry.py     # OpenTelemetry + LangSmith setup, per-request trace flush
 │
 ├── frontend/
 │   ├── pdf_export.py    # ReportLab PDF generator
@@ -188,4 +189,26 @@ uvicorn app.main:app --reload --port 8000
 ```
 
 Then open [http://localhost:8000](http://localhost:8000). The API serves `html-frontend/` at `/`, so the frontend's `/api/...` calls work as they are.
+
+---
+
+## Tracing with LangSmith
+
+Trip plans are traced to [LangSmith](https://smith.langchain.com) when these are set (in `.env` locally, or in Vercel's environment variables):
+
+```bash
+LANGSMITH_TRACING=true
+LANGSMITH_API_KEY=lsv2_...
+LANGSMITH_PROJECT=voyage
+# LANGSMITH_ENDPOINT=https://eu.api.smith.langchain.com   # EU workspaces only
+```
+
+Each trip is one trace named `voyage-trip-plan`:
+
+- Tagged `sequential`; the five agent runs sit directly under it.
+- **Inside each agent:** `OpenAIAgentsTracingProcessor` (registered in `app/telemetry.py`) adds the agent's LLM calls, tool calls (`search_places`, `travel_time`, `get_weather`) and token usage.
+
+Every run carries metadata you can filter on: `pipeline`, `environment` (`local`, `preview` or `production`, from `VERCEL_ENV`), and on Vercel `git_commit`, `git_branch`, `deployment_url` and `region`.
+
+**On Vercel**, traces are uploaded in the background and a serverless function can be paused as soon as its response ends, so each request flushes its traces before the response closes (`flush_traces()` in `app/telemetry.py`). This adds a short delay after the final `done` event, not before it. Add the variables for each environment you want traced (Production, Preview, or both) and redeploy, since environment variables only apply to new deployments.
 

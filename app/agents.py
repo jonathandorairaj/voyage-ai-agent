@@ -1,13 +1,28 @@
 from agents import Agent, Runner
 from app.schemas import DestinationResearch, FoodRecommendations, Itinerary, HotelRecommendation, FlightRecommendation, FinalTravelPlan
 from app.tools import search_places, travel_time, get_weather
-from agents.extensions.handoff_prompt import RECOMMENDED_PROMPT_PREFIX
 from opentelemetry import trace
-from app.telemetry import trips_counter, agent_errors_counter, agent_duration_histogram
+from langsmith import traceable
+from app.telemetry import trips_counter, agent_errors_counter, agent_duration_histogram, DEPLOYMENT_METADATA
+import asyncio
 import time
 import json
 
 tracer = trace.get_tracer("voyage.agents")
+
+# LangSmith run settings for the sequential pipeline (no-op unless LANGSMITH_TRACING=true).
+# Same run name as the LangGraph pipeline; tell them apart by tag / metadata.pipeline.
+LANGSMITH_RUN = dict(
+    name="voyage-trip-plan",
+    run_type="chain",
+    tags=["sequential"],
+    metadata={"pipeline": "sequential", **DEPLOYMENT_METADATA},
+)
+
+
+def _final_event(chunks):
+    """Show the final 'done' event as the streamed run's output in LangSmith."""
+    return json.loads(chunks[-1]) if chunks else None
 
 DEFAULT_MODEL = "gpt-4.1-mini"
 
@@ -16,7 +31,6 @@ DEFAULT_MODEL = "gpt-4.1-mini"
 research_agent = Agent(
     name="Destination Research Agent",
     instructions="""
-    {RECOMMENDED_PROMPT_PREFIX}
     Research the travel destination and provide attractions
     """,
     tools=[search_places],
@@ -28,7 +42,6 @@ research_agent = Agent(
 food_agent = Agent(
     name="Food Explorer",
     instructions="""
-    {RECOMMENDED_PROMPT_PREFIX}
     Reseach and recommend restuarants,popular dishes, and local specialties to try at the destination. 
     """,
     tools=[search_places],
@@ -41,7 +54,6 @@ food_agent = Agent(
 itinerary_agent = Agent(
     name="Itinerary Planner",
     instructions="""
-    {RECOMMENDED_PROMPT_PREFIX}
     Create a detailed day-by-day itinerary for the trip based on the destination research and food recommendations.
     Provide morning, afternoon, and evening activities for each day.
 
@@ -60,7 +72,6 @@ itinerary_agent = Agent(
 hotel_agent = Agent(
     name="Hotel Planner",
     instructions="""
-    {RECOMMENDED_PROMPT_PREFIX}
     Find and recommend suitable hotels or hostels based on the destination research.
     """,
     tools=[search_places],
@@ -71,7 +82,6 @@ hotel_agent = Agent(
 flight_agent = Agent(
     name="Flight Planner",
     instructions="""
-    {RECOMMENDED_PROMPT_PREFIX}
     Research and recommend flights to the destination, including airlines, prices, departure and arrival times, and dates.
     """,
     output_type=FlightRecommendation
@@ -135,18 +145,32 @@ critic_agent = Agent(
 #     return result.final_output
 
 
+
+async def _run_agent(agent, prompt):
+    """Run one agent in its own asyncio task.
+
+    LangSmith's OpenAIAgentsTracingProcessor clears the "current parent run"
+    when an agent's trace ends. Run directly, all five agents share one context,
+    so every agent after the first would start a separate root trace instead of
+    nesting under voyage-trip-plan. A task gets a copy of the context, so that
+    reset stays inside it. (LangGraph nodes already run as separate tasks.)
+    """
+    return await asyncio.create_task(Runner.run(agent, prompt))
+
+
+@traceable(**LANGSMITH_RUN)
 async def run_trip_planner(user_query: str):
 
 
     # 1️⃣ Research
-    research_result = await Runner.run(
+    research_result = await _run_agent(
         research_agent,
         user_query
     )
     research = research_result.final_output
 
     # 2️⃣ Hotels
-    hotel_result = await Runner.run(
+    hotel_result = await _run_agent(
         hotel_agent,
         f"""
 User request:
@@ -159,7 +183,7 @@ Destination research:
     hotels = hotel_result.final_output.hotels
 
     # 3️⃣ Food
-    food_result = await Runner.run(
+    food_result = await _run_agent(
         food_agent,
         f"""
 User request:
@@ -172,7 +196,7 @@ Destination research:
     restaurants = food_result.final_output
 
     # 4️⃣ Itinerary
-    itinerary_result = await Runner.run(
+    itinerary_result = await _run_agent(
         itinerary_agent,
         f"""
 User request:
@@ -191,7 +215,7 @@ Food recommendations:
     itinerary = itinerary_result.final_output
 
     # 5️⃣ Critic / Final Plan
-    final_result = await Runner.run(
+    final_result = await _run_agent(
         critic_agent,
         f"""
 User request:
@@ -214,6 +238,7 @@ Itinerary:
     return final_result.final_output
 
 
+@traceable(**LANGSMITH_RUN, reduce_fn=_final_event)
 async def run_trip_planner_stream(user_query: str):
 
     with tracer.start_as_current_span("trip.plan") as root_span:
@@ -225,7 +250,7 @@ async def run_trip_planner_stream(user_query: str):
         with tracer.start_as_current_span("agent.research") as span:
             t0 = time.perf_counter()
             try:
-                research_result = await Runner.run(research_agent, user_query)
+                research_result = await _run_agent(research_agent, user_query)
                 research = research_result.final_output
                 span.set_attribute("destination", research.destination)
             except Exception as e:
@@ -253,7 +278,7 @@ async def run_trip_planner_stream(user_query: str):
         with tracer.start_as_current_span("agent.hotels") as span:
             t0 = time.perf_counter()
             try:
-                hotel_result = await Runner.run(
+                hotel_result = await _run_agent(
                     hotel_agent,
                     f"""
 User request:
@@ -285,7 +310,7 @@ Destination research:
         with tracer.start_as_current_span("agent.food") as span:
             t0 = time.perf_counter()
             try:
-                food_result = await Runner.run(
+                food_result = await _run_agent(
                     food_agent,
                     f"""
 User request:
@@ -317,7 +342,7 @@ Destination research:
         with tracer.start_as_current_span("agent.itinerary") as span:
             t0 = time.perf_counter()
             try:
-                itinerary_result = await Runner.run(
+                itinerary_result = await _run_agent(
                     itinerary_agent,
                     f"""
 User request:
@@ -358,7 +383,7 @@ Food recommendations:
         with tracer.start_as_current_span("agent.critic") as span:
             t0 = time.perf_counter()
             try:
-                final_result = await Runner.run(
+                final_result = await _run_agent(
                     critic_agent,
                     f"""
 User request:

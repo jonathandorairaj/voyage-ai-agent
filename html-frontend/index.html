@@ -600,6 +600,14 @@
           appendToResult(renderItineraryHTML(data.itinerary || []));
           break;
 
+        case 'error': {
+          const errDiv = document.createElement('div');
+          errDiv.className = 'error-msg';
+          errDiv.textContent = `Couldn't finish this trip. ${data.message || ''} Try again.`;
+          chatMessages.appendChild(errDiv);
+          break;
+        }
+
         case 'done':
           // Critic's final result — save to history and enable PDF
           const result = data.result;
