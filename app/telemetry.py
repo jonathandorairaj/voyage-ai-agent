@@ -1,3 +1,4 @@
+import asyncio
 import os
 import logging
 
@@ -12,6 +13,28 @@ from opentelemetry.exporter.otlp.proto.http.metric_exporter import OTLPMetricExp
 from opentelemetry.instrumentation.requests import RequestsInstrumentor
 
 logger = logging.getLogger(__name__)
+
+# Load .env before anything imports langsmith: it reads (and caches) the
+# LANGSMITH_* variables on first use. On Vercel there is no .env and this is a no-op.
+from dotenv import load_dotenv  # noqa: E402
+
+load_dotenv()
+
+
+def langsmith_enabled() -> bool:
+    return os.getenv("LANGSMITH_TRACING", "").lower() == "true" and bool(os.getenv("LANGSMITH_API_KEY"))
+
+
+# Where a trace came from; attached to every LangSmith run so you can filter
+# production vs preview vs local, and tie a trace to the commit that produced it.
+# The VERCEL_* variables are set automatically on Vercel.
+DEPLOYMENT_METADATA = {k: v for k, v in {
+    "environment": os.getenv("VERCEL_ENV") or os.getenv("ENVIRONMENT") or "local",
+    "git_commit": (os.getenv("VERCEL_GIT_COMMIT_SHA") or "")[:7],
+    "git_branch": os.getenv("VERCEL_GIT_COMMIT_REF"),
+    "deployment_url": os.getenv("VERCEL_URL"),
+    "region": os.getenv("VERCEL_REGION"),
+}.items() if v}
 
 
 def setup_telemetry() -> None:
@@ -85,3 +108,56 @@ agent_duration_histogram = _meter.create_histogram(
     description="Time spent inside each agent (seconds)",
     unit="s",
 )
+
+
+def setup_langsmith() -> None:
+    """
+    Enable LangSmith tracing for the OpenAI Agents SDK.
+
+    LangGraph runs and @traceable functions are traced by LangSmith on their own
+    once LANGSMITH_TRACING=true and LANGSMITH_API_KEY are set. Agents SDK calls
+    (Runner.run: LLM generations, tool calls, token usage) are not, so register
+    LangSmith's processor with the SDK. Its spans nest under whichever LangSmith
+    run is active (a LangGraph node or the traced sequential pipeline).
+
+    add_trace_processor (not set_trace_processors) keeps OpenAI's own tracing too.
+    """
+    if not langsmith_enabled():
+        logger.info("LANGSMITH_TRACING/LANGSMITH_API_KEY not set — LangSmith tracing disabled")
+        return
+
+    from agents import add_trace_processor
+    from langsmith.wrappers import OpenAIAgentsTracingProcessor
+
+    add_trace_processor(OpenAIAgentsTracingProcessor(metadata=DEPLOYMENT_METADATA))
+    logger.info(
+        "LangSmith tracing enabled (project=%s, environment=%s)",
+        os.getenv("LANGSMITH_PROJECT", "default"), DEPLOYMENT_METADATA["environment"],
+    )
+
+
+def _flush_all() -> None:
+    if langsmith_enabled():
+        from langsmith.run_trees import get_cached_client
+
+        # One shared client queues everything: LangGraph runs, @traceable runs and
+        # the Agents SDK spans from OpenAIAgentsTracingProcessor.
+        get_cached_client().flush(timeout=10)
+    provider = trace.get_tracer_provider()
+    if hasattr(provider, "force_flush"):        # only the SDK provider (OTel export on)
+        provider.force_flush(timeout_millis=5000)
+
+
+async def flush_traces() -> None:
+    """
+    Send any buffered traces before the request finishes.
+
+    Trace exporters upload from background threads. On Vercel the function can
+    be paused as soon as the response ends (there is no waitUntil for Python and
+    only ~500 ms after SIGTERM), so anything still buffered would be lost. Call
+    this at the end of every request that produces traces.
+    """
+    try:
+        await asyncio.to_thread(_flush_all)
+    except Exception:  # never fail a request because tracing couldn't upload
+        logger.warning("Trace flush failed", exc_info=True)

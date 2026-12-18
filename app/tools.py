@@ -1,3 +1,4 @@
+import logging
 import os
 import requests
 from dotenv import load_dotenv
@@ -9,24 +10,48 @@ load_dotenv()
 GOOGLE_MAPS_KEY = os.getenv("GOOGLE_MAPS_KEY")
 OPENWEATHER_KEY = os.getenv("OPENWEATHER_KEY")
 
+logger = logging.getLogger(__name__)
+_warned: set = set()
+_coords_cache: dict = {}
+
+
+def _google_status(data: dict, api: str) -> str:
+    """Return Google's status and log failures (once per API and status).
+
+    Google reports errors such as REQUEST_DENIED (API not enabled for the key)
+    inside a 200 response, so without this they look like "no results".
+    """
+    status = data.get("status", "UNKNOWN")
+    if status not in ("OK", "ZERO_RESULTS") and (api, status) not in _warned:
+        _warned.add((api, status))
+        logger.warning("Google %s API returned %s: %s", api, status, data.get("error_message", ""))
+    return status
+
+
 def get_location_coords(location):
+    """City or place name -> (lat, lng), or (None, None) if it can't be found.
 
-    url = "https://maps.googleapis.com/maps/api/geocode/json"
+    Uses the Geocoding API and falls back to Places Text Search, so a key that
+    only has the Places API enabled still works. Successful lookups are cached.
+    """
+    key = location.strip().lower()
+    if key in _coords_cache:
+        return _coords_cache[key]
 
-    params = {
-        "address": location,
-        "key": GOOGLE_MAPS_KEY
-    }
-
-    r = requests.get(url, params=params)
-
-    data = r.json()
-
-    if data["results"]:
-
-        loc = data["results"][0]["geometry"]["location"]
-
-        return loc["lat"], loc["lng"]
+    lookups = [
+        ("Geocoding", "https://maps.googleapis.com/maps/api/geocode/json", {"address": location}),
+        ("Places Text Search", "https://maps.googleapis.com/maps/api/place/textsearch/json", {"query": location}),
+    ]
+    for api, url, params in lookups:
+        try:
+            data = requests.get(url, params={**params, "key": GOOGLE_MAPS_KEY}, timeout=10).json()
+        except (requests.RequestException, ValueError):
+            logger.warning("Google %s request for %r failed", api, location, exc_info=True)
+            continue
+        if _google_status(data, api) == "OK" and data.get("results"):
+            loc = data["results"][0]["geometry"]["location"]
+            _coords_cache[key] = (loc["lat"], loc["lng"])
+            return _coords_cache[key]
 
     return None, None
 
@@ -38,12 +63,21 @@ def search_places(query: str, location: str) -> List[Place]:
     """
     Search Google Places for attractions, restaurants, or hotels.
 
-    Use this tool to find places relevant to travel planning.
+    Args:
+        query: "attractions", "hotels" or "restaurants", or a keyword such as "gelato".
+        location: the city, e.g. "Turin".
+
+    Returns up to 6 places. An empty list means nothing was found or the search
+    failed: don't repeat the same search. Try one different query at most, then
+    use your own knowledge.
     """
 
     url = "https://maps.googleapis.com/maps/api/place/nearbysearch/json"
 
     lat, lng = get_location_coords(location)
+    if lat is None:
+        logger.warning("search_places: could not locate %r", location)
+        return []
 
     # Map query to Google place types
     type_map = {
@@ -73,6 +107,7 @@ def search_places(query: str, location: str) -> List[Place]:
 
         r = requests.get(url, params=params, timeout=10)
         data = r.json()
+        _google_status(data, "Places Nearby Search")
 
         places = []
 
@@ -110,7 +145,7 @@ def search_places(query: str, location: str) -> List[Place]:
         return places
 
     except Exception:
-
+        logger.warning("search_places failed for %r in %r", query, location, exc_info=True)
         return []
 
 @function_tool
@@ -129,6 +164,7 @@ def travel_time(origin: str, destination: str) -> TravelInfo:
     try:
         r = requests.get(url, params=params, timeout=10)
         data = r.json()
+        _google_status(data, "Distance Matrix")
 
         if data.get("rows"):
             element = data["rows"][0]["elements"][0]

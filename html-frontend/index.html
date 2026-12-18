@@ -276,6 +276,7 @@
     .chat-form:focus-within { border-color: var(--accent); }
     .chat-form input {
       flex: 1;
+      min-width: 0;
       background: transparent;
       border: none;
       outline: none;
@@ -295,6 +296,18 @@
       transition: opacity 0.15s;
     }
     .chat-form button:hover { opacity: 0.7; }
+    .chat-form select {
+      background: var(--btn-bg);
+      color: var(--input-text);
+      border: 1px solid var(--btn-border);
+      border-radius: 8px;
+      padding: 4px 6px;
+      font-size: 12px;
+      font-family: inherit;
+      cursor: pointer;
+      max-width: 44%;
+    }
+    .chat-form select:focus { outline: none; border-color: var(--accent); }
 
     /* ── Download button ───────────────────────────────────────────────────── */
     .download-btn {
@@ -381,6 +394,10 @@
     <div class="chat-bar">
       <form class="chat-form" id="chat-form">
         <input id="chat-input" placeholder="Plan your trip..." autocomplete="off" />
+        <select id="pipeline-select" title="Agent pipeline" aria-label="Agent pipeline">
+          <option value="sequential">Sequential</option>
+          <option value="langgraph">Parallel (LangGraph)</option>
+        </select>
         <button type="submit">&#10148;</button>
       </form>
     </div>
@@ -432,6 +449,13 @@
 
     setTheme(localStorage.getItem('voyage_theme') || 'dark');
 
+    // ── Pipeline switch ────────────────────────────────────────────────────────
+    const pipelineSelect = document.getElementById('pipeline-select');
+    pipelineSelect.value = localStorage.getItem('voyage_pipeline') || 'sequential';
+    pipelineSelect.addEventListener('change', () => {
+      localStorage.setItem('voyage_pipeline', pipelineSelect.value);
+    });
+
     // ── Logo ───────────────────────────────────────────────────────────────────
     document.getElementById('hero-logo').src = './airplane.png';
     document.getElementById('sidebar-logo').src = './airplane.png';
@@ -451,6 +475,7 @@
         item.innerHTML = `
           <div class="dest">${esc(trip.destination)}</div>
           <div class="query">${esc(trip.query)}</div>
+          ${trip.pipeline ? `<div class="query">${trip.pipeline === 'langgraph' ? 'Parallel' : 'Sequential'} · ${esc(Number(trip.seconds).toFixed(1))}s</div>` : ''}
         `;
         item.addEventListener('click', () => showTrip(i));
         historyList.appendChild(item);
@@ -533,14 +558,16 @@
     // ── Streaming ──────────────────────────────────────────────────────────────
     async function planTrip(query) {
       currentQuery = query;
-      streamState = { attractions: [], hotels: [], restaurants: [] };
+      streamState = { attractions: [], hotels: [], restaurants: [], got: {}, slots: null };
+      const pipeline = pipelineSelect.value;
+      const t0 = performance.now();
       addUserMessage(query);
       const statusBubble = addStatusBubble();
 
       const response = await fetch(`${API}/plan-trip-stream`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ query }),
+        body: JSON.stringify({ query, pipeline }),
       });
 
       if (!response.ok) throw new Error(`API error: ${response.status}`);
@@ -561,6 +588,15 @@
             const data = JSON.parse(line);
             updateStatus(statusBubble, data);
             handleStreamEvent(data);
+            if (data.status === 'done') {
+              const secs = ((performance.now() - t0) / 1000).toFixed(1);
+              const label = pipeline === 'langgraph' ? 'parallel' : 'sequential';
+              console.info(`Voyage: ${label} pipeline finished in ${secs}s`);
+              trips[trips.length - 1].pipeline = pipeline;
+              trips[trips.length - 1].seconds = Number(secs);
+              saveTrips();
+              renderHistory();
+            }
           } catch (_) {}
         }
       }
@@ -572,43 +608,103 @@
       scrollArea.scrollTop = 0;
     }
 
-    // Handles each stream event and progressively renders sections
+    // Handles each stream event and progressively renders sections.
+    // Sections have fixed slots, so results can arrive in any order (the
+    // LangGraph pipeline runs research, hotels and food at the same time).
+    const SLOT_ORDER = ['research', 'hotels', 'restaurants', 'map', 'itinerary', 'notes'];
+
+    function slot(key) {
+      if (!streamState.slots) {
+        streamState.slots = {};
+        for (const k of SLOT_ORDER) {
+          const div = document.createElement('div');
+          tripResultEl.appendChild(div);
+          streamState.slots[k] = div;
+        }
+      }
+      return streamState.slots[key];
+    }
+
+    function fillSlot(key, html) {
+      slot(key).innerHTML = html;
+      scrollBottom();
+    }
+
     function handleStreamEvent(data) {
       switch (data.status) {
 
         case 'research_done':
           streamState.attractions = data.attractions || [];
-          appendToResult(renderDestinationHTML(data.destination));
-          appendToResult(renderAttractionsHTML(data.attractions || []));
+          streamState.got.research = true;
+          fillSlot('research', renderDestinationHTML(data.destination) + renderAttractionsHTML(streamState.attractions));
+          maybeRenderMap();
           break;
 
         case 'hotels_done':
           streamState.hotels = data.hotels || [];
-          appendToResult(renderHotelsHTML(data.hotels || []));
+          streamState.got.hotels = true;
+          fillSlot('hotels', renderHotelsHTML(streamState.hotels));
+          maybeRenderMap();
           break;
 
         case 'restaurants_done':
           streamState.restaurants = data.restaurants || [];
-          appendToResult(renderRestaurantsHTML(data.restaurants || []));
-          // All place data is now available — render the map
-          appendToResult(renderMapPlaceholderHTML());
-          requestAnimationFrame(() => initMap(streamState));
+          streamState.got.restaurants = true;
+          fillSlot('restaurants', renderRestaurantsHTML(streamState.restaurants));
+          maybeRenderMap();
           break;
 
         case 'itinerary_done':
           streamState.itinerary = data.itinerary || [];
-          appendToResult(renderItineraryHTML(data.itinerary || []));
+          fillSlot('itinerary', renderItineraryHTML(streamState.itinerary));
           break;
 
-        case 'done':
-          // Critic's final result — save to history and enable PDF
+        case 'error': {
+          const errDiv = document.createElement('div');
+          errDiv.className = 'error-msg';
+          errDiv.textContent = `Couldn't finish this trip. ${data.message || ''} Try again.`;
+          chatMessages.appendChild(errDiv);
+          break;
+        }
+
+        case 'done': {
+          // Critic's final result: show what it changed, save to history, enable PDF
           const result = data.result;
-          trips.push({ query: currentQuery, destination: result.destination, result });
+          applyFinalResult(result);
+          fillSlot('notes', renderNotesHTML(result.notes, data.review));
+          trips.push({ query: currentQuery, destination: result.destination, result, review: data.review || null });
           saveTrips();
           renderHistory();
           showPdfButton(result);
           break;
+        }
       }
+    }
+
+    // The critic may revise the itinerary or drop places; re-render only what changed.
+    function applyFinalResult(result) {
+      const same = (a, b) => JSON.stringify(a || []) === JSON.stringify(b || []);
+      let placesChanged = false;
+      if (!same(result.attractions, streamState.attractions)) {
+        streamState.attractions = result.attractions || [];
+        fillSlot('research', renderDestinationHTML(result.destination) + renderAttractionsHTML(streamState.attractions));
+        placesChanged = true;
+      }
+      if (!same(result.hotels, streamState.hotels)) {
+        streamState.hotels = result.hotels || [];
+        fillSlot('hotels', renderHotelsHTML(streamState.hotels));
+        placesChanged = true;
+      }
+      if (!same(result.restaurants, streamState.restaurants)) {
+        streamState.restaurants = result.restaurants || [];
+        fillSlot('restaurants', renderRestaurantsHTML(streamState.restaurants));
+        placesChanged = true;
+      }
+      if (!same(result.itinerary, streamState.itinerary)) {
+        streamState.itinerary = result.itinerary || [];
+        fillSlot('itinerary', renderItineraryHTML(streamState.itinerary));
+      }
+      if (placesChanged && streamState.mapRendered) renderMap();
     }
 
     function appendToResult(html) {
@@ -616,6 +712,21 @@
       div.innerHTML = html;
       tripResultEl.appendChild(div);
       scrollBottom();
+      return div;
+    }
+
+    // Render the map once attractions, hotels and restaurants are all in (any order).
+    function maybeRenderMap() {
+      const g = streamState.got;
+      if (!g.research || !g.hotels || !g.restaurants || streamState.mapRendered) return;
+      streamState.mapRendered = true;
+      renderMap();
+    }
+
+    function renderMap() {
+      if (mapInstance) { mapInstance.remove(); mapInstance = null; }
+      fillSlot('map', renderMapPlaceholderHTML());
+      requestAnimationFrame(() => initMap(streamState));
     }
 
     // ── Trip rendering ─────────────────────────────────────────────────────────
@@ -641,6 +752,7 @@
       appendToResult(renderRestaurantsHTML(result.restaurants || []));
       appendToResult(renderMapPlaceholderHTML());
       appendToResult(renderItineraryHTML(result.itinerary || []));
+      if (result.notes) appendToResult(renderNotesHTML(result.notes, trips.find(t => t.result === result)?.review));
       requestAnimationFrame(() => initMap(result));
       document.getElementById('scroll-area').scrollTop = 0;
     }
@@ -723,6 +835,24 @@
           </div>`;
       });
       return html;
+    }
+
+    function renderNotesHTML(notes, review) {
+      if (!notes) return '';
+      const changes = [];
+      if (review) {
+        if (review.itinerary_revised) changes.push('revised the itinerary');
+        for (const [kind, names] of Object.entries(review.removed || {})) {
+          if (!names || !names.length) continue;
+          const noun = names.length === 1 ? { attractions: 'attraction', hotels: 'hotel', restaurants: 'restaurant' }[kind] : kind;
+          changes.push(`removed ${names.length} ${noun} (${names.map(esc).join(', ')})`);
+        }
+      }
+      const changeLine = review
+        ? `<p class="travel-time">${changes.length ? 'Critic ' + changes.join('; ') + '.' : 'Critic made no changes.'}</p>`
+        : '';
+      return `<div class="section-header">📝 Critic's notes</div>
+        <div class="card"><p>${esc(notes)}</p>${changeLine}</div>`;
     }
 
     // ── Map ────────────────────────────────────────────────────────────────────
